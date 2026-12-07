@@ -23,8 +23,6 @@ jobs:
           config: ${{ inputs.defconfig }}
           merge-configs: '["${{ github.workspace }}/permissive.config"]'
           arch: arm64
-          aosp-clang: true
-          aosp-clang-version: r416183b
-          aosp-gcc: true
+          proton-clang: true
           release: true
           
