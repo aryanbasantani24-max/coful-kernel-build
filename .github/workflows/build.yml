@@ -1,0 +1,30 @@
+name: Build Coful Permissive Kernel
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Defconfig name in arch/arm64/configs/"
+        required: true
+        default: "coful_defconfig"
+permissions:
+  contents: write
+jobs:
+  build-kernel:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Build Kernel
+        uses: dabao1955/kernel_build_action@main
+        with:
+          kernel-url: https://github.com/MotorolaMobilityLLC/kernel-mtk
+          kernel-branch: MMI-S3RWBS32.125-29-2-4-3
+          config: ${{ inputs.defconfig }}
+          merge-configs: '["${{ github.workspace }}/permissive.config"]'
+          arch: arm64
+          aosp-clang: true
+          aosp-clang-version: r416183b
+          aosp-gcc: true
+          release: true
+          
