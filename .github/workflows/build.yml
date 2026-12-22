@@ -1,28 +1,168 @@
-name: Build Coful Permissive Kernel
+name: Coful 4.19 to 5.10 Forward-Port Build
+
 on:
   workflow_dispatch:
     inputs:
-      defconfig:
-        description: "Defconfig name in arch/arm64/configs/"
+      target_510_repo:
+        description: "Git URL of the Moto G31 coful-specific Linux 5.10 source tree (required; do not use another device tree)"
+        required: true
+        type: string
+      target_510_branch:
+        description: "Branch or tag of that coful-specific 5.10 source"
+        required: true
+        type: string
+      target_510_defconfig:
+        description: "Defconfig present in the 5.10 tree for Motorola Moto G31 coful"
         required: true
         default: "coful_defconfig"
+        type: string
+
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: coful-forward-port-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-kernel:
+  build-both-kernels:
+    name: Fetch and build coful 4.19 baseline + coful 5.10 target
     runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      ARCH: arm64
+      LLVM: "1"
+      LLVM_IAS: "0"
+      CLANG_VERSION: r450784d
+      SOURCE_419_URL: https://github.com/MotorolaMobilityLLC/kernel-mtk.git
+      SOURCE_419_BRANCH: MMI-S3RWBS32.125-29-2-4-3
+      TARGET_510_URL: ${{ inputs.target_510_repo }}
+      TARGET_510_BRANCH: ${{ inputs.target_510_branch }}
+      TARGET_510_DEFCONFIG: ${{ inputs.target_510_defconfig }}
+
     steps:
-      - name: Checkout config repo
+      - name: Checkout this coful build-config repository
         uses: actions/checkout@v4
 
-      - name: Build Kernel
-        uses: dabao1955/kernel_build_action@main
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git libelf-dev \
+            libncurses-dev lld llvm make pahole python3 rsync unzip \
+            zip gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Download Android Clang toolchain
+        run: |
+          mkdir -p "$HOME/toolchains/clang"
+          curl -fL --retry 5 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/a71fa4c09d7109d611ee63964fc9fca58fee38cd/clang-${CLANG_VERSION}.tar.gz" \
+            | tar -xz -C "$HOME/toolchains/clang"
+          echo "$HOME/toolchains/clang/bin" >> "$GITHUB_PATH"
+          "$HOME/toolchains/clang/bin/clang" --version
+
+      - name: Fetch exact Motorola Moto G31 4.19 source
+        run: |
+          git clone --depth=1 --branch "$SOURCE_419_BRANCH" \
+            "$SOURCE_419_URL" kernel-4.19
+          test -f kernel-4.19/Makefile
+          grep -q '^VERSION = 4$' kernel-4.19/Makefile
+          grep -q '^PATCHLEVEL = 19$' kernel-4.19/Makefile
+          echo "Verified Motorola MTK 4.19 source:"
+          git -C kernel-4.19 log -1 --oneline
+
+      - name: Fetch Moto G31 coful-specific 5.10 target source
+        run: |
+          test -n "$TARGET_510_URL"
+          test -n "$TARGET_510_BRANCH"
+          git clone --depth=1 --branch "$TARGET_510_BRANCH" \
+            "$TARGET_510_URL" kernel-5.10
+          test -f kernel-5.10/Makefile
+          grep -q '^VERSION = 5$' kernel-5.10/Makefile
+          grep -q '^PATCHLEVEL = 10$' kernel-5.10/Makefile
+          echo "Verified 5.10 target source:"
+          git -C kernel-5.10 log -1 --oneline
+
+      - name: Confirm target tree identifies coful and MT6768
+        run: |
+          if ! grep -RIlE 'coful|MT6768|mt6768' \
+              kernel-5.10/arch/arm64/configs \
+              kernel-5.10/arch/arm64/boot/dts \
+              kernel-5.10/arch/arm64 2>/dev/null | head -n 1 | grep -q .; then
+            echo "::error::The supplied 5.10 tree has no coful/MT6768 identity markers. Refusing to build a different phone."
+            exit 1
+          fi
+          if [ ! -f "kernel-5.10/arch/arm64/configs/$TARGET_510_DEFCONFIG" ]; then
+            echo "::error::Missing $TARGET_510_DEFCONFIG in the supplied 5.10 tree. It must be a coful defconfig."
+            exit 1
+          fi
+
+      - name: Build Motorola Moto G31 coful Linux 4.19 baseline
+        run: |
+          set -euxo pipefail
+          OUT="$GITHUB_WORKSPACE/out-4.19"
+          make -C kernel-4.19 O="$OUT" ARCH=arm64 \
+            CC=clang LLVM=1 LLVM_IAS=0 \
+            CROSS_COMPILE=aarch64-linux-gnu- coful_defconfig
+          kernel-4.19/scripts/kconfig/merge_config.sh -m -O "$OUT" \
+            "$OUT/.config" "$GITHUB_WORKSPACE/permissive.config"
+          make -C kernel-4.19 O="$OUT" ARCH=arm64 \
+            CC=clang LLVM=1 LLVM_IAS=0 \
+            CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          grep -qx 'CONFIG_SECURITY_SELINUX_DEVELOP=y' "$OUT/.config"
+          make -C kernel-4.19 O="$OUT" ARCH=arm64 \
+            CC=clang LLVM=1 LLVM_IAS=0 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            -j"$(nproc)" Image dtbs modules
+          test -s "$OUT/arch/arm64/boot/Image"
+          mkdir -p artifacts/4.19
+          cp "$OUT/arch/arm64/boot/Image" artifacts/4.19/
+          find "$OUT/arch/arm64/boot/dts" -type f \( -name '*.dtb' -o -name '*.dtbo' \) \
+            -exec cp --parents {} artifacts/4.19/ \; || true
+          cp "$OUT/.config" artifacts/4.19/kernel.config
+
+      - name: Build Motorola Moto G31 coful Linux 5.10 target
+        run: |
+          set -euxo pipefail
+          OUT="$GITHUB_WORKSPACE/out-5.10"
+          make -C kernel-5.10 O="$OUT" ARCH=arm64 \
+            CC=clang LLVM=1 LLVM_IAS=0 \
+            CROSS_COMPILE=aarch64-linux-gnu- "$TARGET_510_DEFCONFIG"
+          kernel-5.10/scripts/kconfig/merge_config.sh -m -O "$OUT" \
+            "$OUT/.config" "$GITHUB_WORKSPACE/permissive.config"
+          make -C kernel-5.10 O="$OUT" ARCH=arm64 \
+            CC=clang LLVM=1 LLVM_IAS=0 \
+            CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          grep -qx 'CONFIG_SECURITY_SELINUX_DEVELOP=y' "$OUT/.config"
+          make -C kernel-5.10 O="$OUT" ARCH=arm64 \
+            CC=clang LLVM=1 LLVM_IAS=0 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            -j"$(nproc)" Image dtbs modules
+          test -s "$OUT/arch/arm64/boot/Image"
+          mkdir -p artifacts/5.10
+          cp "$OUT/arch/arm64/boot/Image" artifacts/5.10/
+          find "$OUT/arch/arm64/boot/dts" -type f \( -name '*.dtb' -o -name '*.dtbo' \) \
+            -exec cp --parents {} artifacts/5.10/ \; || true
+          cp "$OUT/.config" artifacts/5.10/kernel.config
+
+      - name: Save source revisions and build metadata
+        if: always()
+        run: |
+          mkdir -p artifacts/metadata
+          git -C kernel-4.19 rev-parse HEAD > artifacts/metadata/source-4.19-commit.txt
+          git -C kernel-5.10 rev-parse HEAD > artifacts/metadata/source-5.10-commit.txt
+          {
+            echo "Device: Motorola Moto G31 (coful), MT6768, ARM64"
+            echo "Baseline: Linux 4.19 / $SOURCE_419_BRANCH"
+            echo "Target: Linux 5.10 / $TARGET_510_BRANCH"
+            echo "Required: CONFIG_SECURITY_SELINUX_DEVELOP=y"
+          } > artifacts/metadata/build-info.txt
+
+      - name: Upload kernel build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          kernel-url: https://github.com/MotorolaMobilityLLC/kernel-mtk
-          kernel-branch: MMI-S3RWBS32.125-29-2-4-3
-          config: ${{ inputs.defconfig }}
-          merge-configs: '["${{ github.workspace }}/permissive.config"]'
-          arch: arm64
-          proton-clang: true
-          release: true
-          
+          name: coful-4.19-and-5.10-kernel-builds
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
